@@ -1,20 +1,28 @@
 """
 LLM Client Wrapper
-Unified OpenAI format API calls
-Supports Ollama num_ctx parameter to prevent prompt truncation
+Supports Anthropic (Claude) and OpenAI-compatible APIs (Ollama, etc.)
+
+Backend selection:
+  - Anthropic (default): ANTHROPIC_API_KEY set, or LLM_API_KEY starts with "sk-ant-",
+    or LLM_BASE_URL contains "anthropic.com", or LLM_BASE_URL is unset.
+  - OpenAI-compatible (Ollama, etc.): LLM_BASE_URL is set to a non-Anthropic endpoint.
 """
 
 import json
+import logging
 import os
 import re
+import time
 from typing import Optional, Dict, Any, List
 from openai import OpenAI
 
 from ..config import Config
 
+logger = logging.getLogger('mirofish.llm_client')
+
 
 class LLMClient:
-    """LLM Client"""
+    """Unified LLM Client — routes to Anthropic or OpenAI-compatible backend."""
 
     def __init__(
         self,
@@ -24,25 +32,40 @@ class LLMClient:
         timeout: float = 300.0
     ):
         self.api_key = api_key or Config.LLM_API_KEY
-        self.base_url = base_url or Config.LLM_BASE_URL
+        self.base_url = base_url if base_url is not None else Config.LLM_BASE_URL
         self.model = model or Config.LLM_MODEL_NAME
 
         if not self.api_key:
-            raise ValueError("LLM_API_KEY not configured")
+            raise ValueError("ANTHROPIC_API_KEY (or LLM_API_KEY) not configured")
 
-        self.client = OpenAI(
-            api_key=self.api_key,
-            base_url=self.base_url,
-            timeout=timeout,
-        )
+        if self._is_anthropic():
+            import anthropic as _anthropic
+            self._ant_client = _anthropic.Anthropic(api_key=self.api_key, timeout=timeout)
+            self.client = None
+        else:
+            self._ant_client = None
+            self.client = OpenAI(
+                api_key=self.api_key,
+                base_url=self.base_url,
+                timeout=timeout,
+            )
 
         # Ollama context window size — prevents prompt truncation.
-        # Read from env OLLAMA_NUM_CTX, default 8192 (Ollama default is only 2048).
         self._num_ctx = int(os.environ.get('OLLAMA_NUM_CTX', '8192'))
 
+    def _is_anthropic(self) -> bool:
+        """True when the configured backend is Anthropic Claude."""
+        key = self.api_key or ''
+        url = self.base_url or ''
+        return key.startswith('sk-ant-') or 'anthropic.com' in url or not url
+
     def _is_ollama(self) -> bool:
-        """Check if we're talking to an Ollama server."""
+        """True when the configured backend is a local Ollama server."""
         return '11434' in (self.base_url or '')
+
+    # ------------------------------------------------------------------
+    # Public interface
+    # ------------------------------------------------------------------
 
     def chat(
         self,
@@ -52,38 +75,20 @@ class LLMClient:
         response_format: Optional[Dict] = None
     ) -> str:
         """
-        Send chat request
+        Send a chat request and return the response text.
 
         Args:
-            messages: Message list
-            temperature: Temperature parameter
-            max_tokens: Max token count
-            response_format: Response format (e.g., JSON mode)
+            messages: Message list (role/content dicts, system messages supported)
+            temperature: Sampling temperature
+            max_tokens: Maximum output tokens
+            response_format: Response format hint (ignored for Anthropic)
 
         Returns:
             Model response text
         """
-        kwargs = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-
-        if response_format:
-            kwargs["response_format"] = response_format
-
-        # For Ollama: pass num_ctx via extra_body to prevent prompt truncation
-        if self._is_ollama() and self._num_ctx:
-            kwargs["extra_body"] = {
-                "options": {"num_ctx": self._num_ctx}
-            }
-
-        response = self.client.chat.completions.create(**kwargs)
-        content = response.choices[0].message.content
-        # Some models (like MiniMax M2.5) include <think>thinking content in response, need to remove
-        content = re.sub(r'<think>[\s\S]*?</think>', '', content).strip()
-        return content
+        if self._is_anthropic():
+            return self._chat_anthropic(messages, temperature, max_tokens)
+        return self._chat_openai(messages, temperature, max_tokens, response_format)
 
     def chat_json(
         self,
@@ -92,29 +97,108 @@ class LLMClient:
         max_tokens: int = 4096
     ) -> Dict[str, Any]:
         """
-        Send chat request and return JSON
+        Send a chat request and return parsed JSON.
 
-        Args:
-            messages: Message list
-            temperature: Temperature parameter
-            max_tokens: Max token count
+        For Anthropic: relies on prompt-based JSON output (no native JSON mode).
+        For OpenAI-compatible: uses response_format={"type": "json_object"}.
 
         Returns:
             Parsed JSON object
         """
-        response = self.chat(
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"}
-        )
+        if self._is_anthropic():
+            response = self.chat(messages=messages, temperature=temperature, max_tokens=max_tokens)
+        else:
+            response = self.chat(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"}
+            )
+
         # Clean markdown code block markers
-        cleaned_response = response.strip()
-        cleaned_response = re.sub(r'^```(?:json)?\s*\n?', '', cleaned_response, flags=re.IGNORECASE)
-        cleaned_response = re.sub(r'\n?```\s*$', '', cleaned_response)
-        cleaned_response = cleaned_response.strip()
+        cleaned = response.strip()
+        cleaned = re.sub(r'^```(?:json)?\s*\n?', '', cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r'\n?```\s*$', '', cleaned)
+        cleaned = cleaned.strip()
 
         try:
-            return json.loads(cleaned_response)
+            return json.loads(cleaned)
         except json.JSONDecodeError:
-            raise ValueError(f"Invalid JSON format from LLM: {cleaned_response}")
+            # Claude sometimes appends explanatory text after valid JSON.
+            # raw_decode() parses just the first JSON value and ignores trailing text.
+            try:
+                result, _ = json.JSONDecoder().raw_decode(cleaned)
+                return result
+            except json.JSONDecodeError:
+                raise ValueError(f"Invalid JSON format from LLM: {cleaned}")
+
+    # ------------------------------------------------------------------
+    # Backend implementations
+    # ------------------------------------------------------------------
+
+    def _chat_anthropic(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float,
+        max_tokens: int
+    ) -> str:
+        """Call the Anthropic Messages API."""
+        system_parts: List[str] = []
+        user_messages: List[Dict[str, str]] = []
+
+        for msg in messages:
+            if msg['role'] == 'system':
+                system_parts.append(msg['content'])
+            else:
+                user_messages.append(msg)
+
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "messages": user_messages,
+            "temperature": temperature,
+        }
+        if system_parts:
+            kwargs["system"] = "\n".join(system_parts)
+
+        import anthropic as _anthropic
+
+        wait = 60
+        for attempt in range(4):
+            try:
+                response = self._ant_client.messages.create(**kwargs)
+                return response.content[0].text
+            except _anthropic.RateLimitError as e:
+                if attempt == 3:
+                    raise
+                logger.warning(
+                    "Anthropic rate limit hit (attempt %d/4) — waiting %ds before retry. %s",
+                    attempt + 1, wait, e
+                )
+                time.sleep(wait)
+                wait *= 2  # 60s → 120s → 240s
+
+    def _chat_openai(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float,
+        max_tokens: int,
+        response_format: Optional[Dict]
+    ) -> str:
+        """Call an OpenAI-compatible API (Ollama, etc.)."""
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format:
+            kwargs["response_format"] = response_format
+        if self._is_ollama() and self._num_ctx:
+            kwargs["extra_body"] = {"options": {"num_ctx": self._num_ctx}}
+
+        response = self.client.chat.completions.create(**kwargs)
+        content = response.choices[0].message.content
+        # Strip <think>…</think> blocks some models include
+        content = re.sub(r'<think>[\s\S]*?</think>', '', content).strip()
+        return content

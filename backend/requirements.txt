@@ -12,6 +12,8 @@ flask-cors>=6.0.0
 # ============= LLM 相关 =============
 # OpenAI SDK（统一使用 OpenAI 格式调用 LLM / Ollama）
 openai>=1.0.0
+# Anthropic SDK (Claude Haiku / Sonnet / Opus)
+anthropic>=0.50.0
 # HTTP client for Ollama embedding API
 requests>=2.28.0
 

@@ -27,10 +27,14 @@ class Config:
     # JSON configuration - disable ASCII escaping to display Chinese directly (not as \uXXXX)
     JSON_AS_ASCII = False
 
-    # LLM configuration (unified OpenAI format)
-    LLM_API_KEY = os.environ.get('LLM_API_KEY')
-    LLM_BASE_URL = os.environ.get('LLM_BASE_URL', 'http://localhost:11434/v1')
-    LLM_MODEL_NAME = os.environ.get('LLM_MODEL_NAME', 'qwen2.5:32b')
+    # LLM configuration
+    # ANTHROPIC_API_KEY is the standard env var for Anthropic; LLM_API_KEY is the legacy fallback
+    LLM_API_KEY = os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('LLM_API_KEY')
+    LLM_BASE_URL = os.environ.get('LLM_BASE_URL')  # None = use Anthropic default endpoint
+    LLM_MODEL_NAME = os.environ.get('LLM_MODEL_NAME', 'claude-haiku-4-5')
+
+    # Report Agent uses a more capable model for complex reasoning
+    REPORT_AGENT_MODEL_NAME = os.environ.get('REPORT_AGENT_MODEL_NAME', 'claude-sonnet-4-6')
 
     # Neo4j configuration
     NEO4J_URI = os.environ.get('NEO4J_URI', 'bolt://localhost:7687')
@@ -74,7 +78,7 @@ class Config:
         """Validate required configuration"""
         errors = []
         if not cls.LLM_API_KEY:
-            errors.append("LLM_API_KEY not configured (set to any non-empty value, e.g. 'ollama')")
+            errors.append("ANTHROPIC_API_KEY not configured (or LLM_API_KEY for Ollama/other providers)")
         if not cls.NEO4J_URI:
             errors.append("NEO4J_URI not configured")
         if not cls.NEO4J_PASSWORD:
