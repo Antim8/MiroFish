@@ -1,9 +1,21 @@
 services:
+  # The full app container is opt-in (profile "app") so that running
+  # `docker compose up` only starts infrastructure (Neo4j + Ollama).
+  # This lets you run the backend/frontend natively without port conflicts.
+  #
+  # Development workflow (recommended):
+  #   docker compose up                          ← starts Neo4j + Ollama only
+  #   cd backend && uv run flask run ...         ← backend on :5001
+  #   cd frontend && npm run dev                 ← frontend on :3000
+  #
+  # Full Docker workflow:
+  #   docker compose --profile app up            ← starts everything in containers
   mirofish:
     build: .
     # Or use pre-built image (when available):
     # image: ghcr.io/nikmcfly/mirofish-offline:latest
     container_name: mirofish-offline
+    profiles: ["app"]
     env_file:
       - .env
     ports:
@@ -40,6 +52,9 @@ services:
       retries: 10
       start_period: 30s
 
+  # Ollama runs in CPU mode by default — compatible with Apple Silicon and any machine
+  # without an NVIDIA GPU.  For NVIDIA GPU acceleration on Linux/Windows use:
+  #   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up
   ollama:
     image: ollama/ollama:latest
     container_name: mirofish-ollama
@@ -48,13 +63,6 @@ services:
     volumes:
       - ollama_data:/root/.ollama
     restart: unless-stopped
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
 
 volumes:
   neo4j_data:

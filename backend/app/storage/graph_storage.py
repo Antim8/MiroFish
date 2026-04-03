@@ -109,6 +109,12 @@ class GraphStorage(ABC):
             Dict with 'edges' and/or 'nodes' lists (wrapped by GraphToolsService into SearchResult)
         """
 
+    # --- Resume support ---
+
+    @abstractmethod
+    def count_episodes(self, graph_id: str) -> int:
+        """Count Episode nodes (processed chunks) for a graph."""
+
     # --- Graph info ---
 
     @abstractmethod

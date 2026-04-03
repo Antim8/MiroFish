@@ -187,28 +187,47 @@ class GraphBuilderService:
         graph_id: str,
         chunks: List[str],
         batch_size: int = 3,
-        progress_callback: Optional[Callable] = None
+        progress_callback: Optional[Callable] = None,
+        skip_count: int = 0
     ) -> List[str]:
-        """Add text in batches to graph, return uuid list of all episodes"""
+        """Add text in batches to graph, return uuid list of all episodes.
+
+        Args:
+            skip_count: Number of chunks to skip (already processed on a
+                        previous run). Progress is reported relative to the
+                        full chunk list so the UI shows accurate totals.
+        """
         episode_uuids = []
         total_chunks = len(chunks)
-        total_batches = (total_chunks + batch_size - 1) // batch_size
+        remaining_chunks = chunks[skip_count:]
+        total_remaining = len(remaining_chunks)
+        total_batches = (total_remaining + batch_size - 1) // batch_size
 
-        logger.info(f"[graph_build] Starting: {total_chunks} chunks, {total_batches} batches (batch_size={batch_size})")
+        if skip_count > 0:
+            logger.info(
+                f"[graph_build] Resuming: skipping {skip_count}/{total_chunks} "
+                f"already-processed chunks"
+            )
 
-        for i in range(0, total_chunks, batch_size):
-            batch_chunks = chunks[i:i + batch_size]
+        logger.info(
+            f"[graph_build] Starting: {total_remaining} chunks to process "
+            f"(of {total_chunks} total), {total_batches} batches (batch_size={batch_size})"
+        )
+
+        for i in range(0, total_remaining, batch_size):
+            batch_chunks = remaining_chunks[i:i + batch_size]
             batch_num = i // batch_size + 1
+            abs_offset = skip_count + i  # absolute index within full chunk list
 
             if progress_callback:
-                progress = (i + len(batch_chunks)) / total_chunks
+                progress = (abs_offset + len(batch_chunks)) / total_chunks
                 progress_callback(
                     f"Processing batch {batch_num}/{total_batches} ({len(batch_chunks)} chunks)...",
                     progress
                 )
 
             for j, chunk in enumerate(batch_chunks):
-                chunk_idx = i + j + 1
+                chunk_idx = abs_offset + j + 1
                 chunk_preview = chunk[:80].replace('\n', ' ')
                 logger.info(
                     f"[graph_build] Chunk {chunk_idx}/{total_chunks} "

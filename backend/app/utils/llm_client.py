@@ -163,7 +163,7 @@ class LLMClient:
 
         import anthropic as _anthropic
 
-        wait = 60
+        rate_wait = 60
         for attempt in range(4):
             try:
                 response = self._ant_client.messages.create(**kwargs)
@@ -172,11 +172,21 @@ class LLMClient:
                 if attempt == 3:
                     raise
                 logger.warning(
-                    "Anthropic rate limit hit (attempt %d/4) — waiting %ds before retry. %s",
-                    attempt + 1, wait, e
+                    "Anthropic rate limit (attempt %d/4) — waiting %ds. %s",
+                    attempt + 1, rate_wait, e
                 )
-                time.sleep(wait)
-                wait *= 2  # 60s → 120s → 240s
+                time.sleep(rate_wait)
+                rate_wait *= 2  # 60s → 120s → 240s
+            except _anthropic.APIStatusError as e:
+                # Retry transient server-side errors (500 Internal Server Error, 529 Overloaded)
+                if e.status_code not in (500, 529) or attempt == 3:
+                    raise
+                retry_wait = 10 * (2 ** attempt)  # 10s → 20s → 40s
+                logger.warning(
+                    "Anthropic API %d (attempt %d/4) — waiting %ds before retry. %s",
+                    e.status_code, attempt + 1, retry_wait, e
+                )
+                time.sleep(retry_wait)
 
     def _chat_openai(
         self,

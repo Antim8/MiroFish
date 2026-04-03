@@ -1,0 +1,16 @@
+# NVIDIA GPU override for Ollama.
+# Use on Linux/Windows hosts with an NVIDIA GPU and nvidia-container-toolkit installed:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up
+#
+# Do NOT use this on Apple Silicon Macs — Docker Desktop on Mac has no NVIDIA GPU support.
+
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

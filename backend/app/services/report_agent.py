@@ -1292,7 +1292,6 @@ class ReportAgent:
         tool_calls_count = 0
         max_iterations = 5  # Maximum iterations
         min_tool_calls = 3  # Minimum tool calls
-        conflict_retries = 0  # Consecutive conflicts where tool calls and Final Answer appear simultaneously
         used_tools = set()  # Record tool names already called
         all_tools = {"insight_forge", "panorama_search", "quick_search", "interview_agents"}
 
@@ -1334,31 +1333,27 @@ class ReportAgent:
 
             # ── Conflict handling: LLM simultaneously output tool calls and Final Answer ──
             if has_tool_calls and has_final_answer:
-                conflict_retries += 1
-                logger.warning(
-                    f"Section {section.title} round {iteration+1} : "
-                    f"LLM simultaneously output tool calls and Final Answer (round {conflict_retries} conflicts)"
-                )
-
-                if conflict_retries <= 2:
-                    # First two times: discard this response and request LLM to reply again
-                    messages.append({"role": "assistant", "content": response})
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            "[Format Error] You cannot include both tool calls and Final Answer in one reply.\n"
-                            "Each reply can only do one of the following:\n"
-                            "- Call a tool (output a <tool_call> block, don't write Final Answer)\n"
-                            "- Output final content (starting with 'Final Answer:', don't include <tool_call>)\n"
-                            "Please reply again and only do one of these."
-                        ),
-                    })
-                    continue
+                if tool_calls_count >= min_tool_calls:
+                    # Already have enough tool calls — Claude's Final Answer is valid, accept it
+                    logger.info(
+                        f"Section {section.title} round {iteration+1}: conflict resolved — "
+                        f"accepting Final Answer (already have {tool_calls_count} tool calls)"
+                    )
+                    final_answer = response.split("Final Answer:")[-1].strip()
+                    if self.report_logger:
+                        self.report_logger.log_section_content(
+                            section_title=section.title,
+                            section_index=section_index,
+                            content=final_answer,
+                            tool_calls_count=tool_calls_count
+                        )
+                    return final_answer
                 else:
-                    # Third time: downgrade, truncate to first tool call, force execution
-                    logger.warning(
-                        f"Section {section.title}: consecutive {conflict_retries} conflicts，"
-                        "downgraded to truncate and execute first tool call"
+                    # Not enough tool calls yet — execute the tool call, drop the premature Final Answer
+                    logger.info(
+                        f"Section {section.title} round {iteration+1}: conflict resolved — "
+                        f"executing tool call, dropping premature Final Answer "
+                        f"({tool_calls_count}/{min_tool_calls} tool calls so far)"
                     )
                     first_tool_end = response.find('</tool_call>')
                     if first_tool_end != -1:
@@ -1366,7 +1361,6 @@ class ReportAgent:
                         tool_calls = self._parse_tool_calls(response)
                         has_tool_calls = bool(tool_calls)
                     has_final_answer = False
-                    conflict_retries = 0
 
             # Log LLM response
             if self.report_logger:
@@ -1538,9 +1532,10 @@ class ReportAgent:
         return final_answer
     
     def generate_report(
-        self, 
+        self,
         progress_callback: Optional[Callable[[str, int, str], None]] = None,
-        report_id: Optional[str] = None
+        report_id: Optional[str] = None,
+        resume: bool = False
     ) -> Report:
         """
         Generate complete report (realtime output per section)
@@ -1603,37 +1598,49 @@ class ReportAgent:
             )
             ReportManager.save_report(report)
             
-            # phase1: planoutline
-            report.status = ReportStatus.PLANNING
-            ReportManager.update_progress(
-                report_id, "planning", 5, "Start planning report outline...",
-                completed_sections=[]
-            )
-            
-            # Log outline planning start
-            self.report_logger.log_planning_start()
-            
-            if progress_callback:
-                progress_callback("planning", 0, "Start planning report outline...")
-            
-            outline = self.plan_outline(
-                progress_callback=lambda stage, prog, msg: 
-                    progress_callback(stage, prog // 5, msg) if progress_callback else None
-            )
-            report.outline = outline
-            
-            # recordplancompletion log
-            self.report_logger.log_planning_complete(outline.to_dict())
-            
-            # saveoutlinetofile
-            ReportManager.save_outline(report_id, outline)
-            ReportManager.update_progress(
-                report_id, "planning", 15, f"Outline planning completed, total{len(outline.sections)}sections",
-                completed_sections=[]
-            )
-            ReportManager.save_report(report)
-            
-            logger.info(f"outlinesavedtofile: {report_id}/outline.json")
+            # phase1: plan outline (skip if resuming with existing outline.json)
+            outline_path = ReportManager._get_outline_path(report_id)
+            if resume and os.path.exists(outline_path):
+                with open(outline_path, 'r', encoding='utf-8') as _f:
+                    _od = json.load(_f)
+                outline = ReportOutline(
+                    title=_od['title'],
+                    summary=_od['summary'],
+                    sections=[ReportSection(title=s['title'], content=s.get('content', ''))
+                               for s in _od.get('sections', [])]
+                )
+                report.outline = outline
+                logger.info(f"Resume: loaded existing outline ({len(outline.sections)} sections) from {report_id}")
+                ReportManager.update_progress(
+                    report_id, "generating", 15,
+                    f"Resuming from existing outline ({len(outline.sections)} sections)",
+                    completed_sections=[]
+                )
+                if progress_callback:
+                    progress_callback("generating", 15, f"Resuming from existing outline...")
+            else:
+                report.status = ReportStatus.PLANNING
+                ReportManager.update_progress(
+                    report_id, "planning", 5, "Start planning report outline...",
+                    completed_sections=[]
+                )
+                self.report_logger.log_planning_start()
+                if progress_callback:
+                    progress_callback("planning", 0, "Start planning report outline...")
+                outline = self.plan_outline(
+                    progress_callback=lambda stage, prog, msg:
+                        progress_callback(stage, prog // 5, msg) if progress_callback else None
+                )
+                report.outline = outline
+                self.report_logger.log_planning_complete(outline.to_dict())
+                ReportManager.save_outline(report_id, outline)
+                ReportManager.update_progress(
+                    report_id, "planning", 15,
+                    f"Outline planning completed, total{len(outline.sections)}sections",
+                    completed_sections=[]
+                )
+                ReportManager.save_report(report)
+                logger.info(f"outlinesavedtofile: {report_id}/outline.json")
             
             # Phase 2: Sequentially generate sectionsgeneration (per sectionsave）
             report.status = ReportStatus.GENERATING
@@ -1644,7 +1651,23 @@ class ReportAgent:
             for i, section in enumerate(outline.sections):
                 section_num = i + 1
                 base_progress = 20 + int((i / total_sections) * 70)
-                
+
+                # Resume: skip sections whose file already exists on disk
+                existing_section_path = ReportManager._get_section_path(report_id, section_num)
+                if resume and os.path.exists(existing_section_path):
+                    with open(existing_section_path, 'r', encoding='utf-8') as _sf:
+                        existing_md = _sf.read()
+                    # Strip the "## Title\n\n" header that save_section() prepends
+                    body = existing_md
+                    header = f"## {section.title}\n\n"
+                    if body.startswith(header):
+                        body = body[len(header):]
+                    section.content = body.rstrip()
+                    generated_sections.append(f"## {section.title}\n\n{section.content}")
+                    completed_section_titles.append(section.title)
+                    logger.info(f"Resume: skipping already-generated section {section_num}: {section.title}")
+                    continue
+
                 # Update progress
                 ReportManager.update_progress(
                     report_id, "generating", base_progress,
@@ -1652,14 +1675,14 @@ class ReportAgent:
                     current_section=section.title,
                     completed_sections=completed_section_titles
                 )
-                
+
                 if progress_callback:
                     progress_callback(
-                        "generating", 
-                        base_progress, 
+                        "generating",
+                        base_progress,
                         f"generatinggenerateSection: {section.title} ({section_num}/{total_sections})"
                     )
-                
+
                 # Generate main sectioncontent
                 section_content = self._generate_section_react(
                     section=section,

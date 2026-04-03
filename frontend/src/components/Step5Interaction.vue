@@ -313,6 +313,19 @@
 
         <!-- Survey Mode -->
         <div v-if="activeTab === 'survey'" class="survey-container">
+          <!-- Environment offline warning -->
+          <div v-if="envAlive === false" class="env-dead-banner">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+              <line x1="12" y1="9" x2="12" y2="13"></line>
+              <line x1="12" y1="17" x2="12.01" y2="17"></line>
+            </svg>
+            <div>
+              <strong>Simulation environment is not running.</strong>
+              The survey feature requires an active simulation. Please go back to <strong>Step 3</strong> and run the simulation again, then return here to send surveys.
+            </div>
+          </div>
+
           <!-- Survey Setup -->
           <div class="survey-setup">
             <div class="setup-section">
@@ -363,14 +376,23 @@
               ></textarea>
             </div>
 
-            <button 
+            <button
               class="survey-submit-btn"
-              :disabled="selectedAgents.size === 0 || !surveyQuestion.trim() || isSurveying"
+              :disabled="selectedAgents.size === 0 || !surveyQuestion.trim() || isSurveying || envAlive === false"
               @click="submitSurvey"
             >
               <span v-if="isSurveying" class="loading-spinner"></span>
               <span v-else>Send Survey</span>
             </button>
+
+            <div v-if="surveyError" class="survey-error">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10"></circle>
+                <line x1="12" y1="8" x2="12" y2="12"></line>
+                <line x1="12" y1="16" x2="12.01" y2="16"></line>
+              </svg>
+              <span>{{ surveyError }}</span>
+            </div>
           </div>
 
           <!-- Survey Results -->
@@ -413,7 +435,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { chatWithReport, getReport, getAgentLog } from '../api/report'
-import { interviewAgents, getSimulationProfilesRealtime } from '../api/simulation'
+import { interviewAgents, getSimulationProfilesRealtime, getEnvStatus } from '../api/simulation'
 
 const props = defineProps({
   reportId: String,
@@ -444,6 +466,8 @@ const selectedAgents = ref(new Set())
 const surveyQuestion = ref('')
 const surveyResults = ref([])
 const isSurveying = ref(false)
+const surveyError = ref('')
+const envAlive = ref(null) // null = unknown, true = alive, false = dead
 
 // Report Data
 const reportOutline = ref(null)
@@ -509,11 +533,19 @@ const selectReportAgentChat = () => {
   chatHistory.value = chatHistoryCache.value['report_agent'] || []
 }
 
-const selectSurveyTab = () => {
+const selectSurveyTab = async () => {
   activeTab.value = 'survey'
   selectedAgent.value = null
   selectedAgentIndex.value = null
   showAgentDropdown.value = false
+
+  if (!props.simulationId) return
+  try {
+    const res = await getEnvStatus({ simulation_id: props.simulationId })
+    envAlive.value = res?.data?.env_alive ?? false
+  } catch {
+    envAlive.value = false
+  }
 }
 
 const toggleAgentDropdown = () => {
@@ -803,6 +835,7 @@ const submitSurvey = async () => {
   if (selectedAgents.value.size === 0 || !surveyQuestion.value.trim()) return
 
   isSurveying.value = true
+  surveyError.value = ''
   addLog(`Sending survey to ${selectedAgents.value.size} targets...`)
 
   try {
@@ -862,7 +895,9 @@ const submitSurvey = async () => {
       throw new Error(res.error || 'Request failed')
     }
   } catch (err) {
-    addLog(`Survey submission failed: ${err.message}`)
+    const detail = err.response?.data?.error || err.message || 'Survey failed.'
+    addLog(`Survey submission failed: ${detail}`)
+    surveyError.value = detail
   } finally {
     isSurveying.value = false
   }
@@ -2375,6 +2410,45 @@ watch(() => props.simulationId, (newId) => {
   background: #E5E7EB;
   color: #9CA3AF;
   cursor: not-allowed;
+}
+
+.env-dead-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 16px 24px 0;
+  padding: 14px 16px;
+  background: #FFFBEB;
+  border: 1px solid #FCD34D;
+  border-radius: 8px;
+  color: #92400E;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.env-dead-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #D97706;
+}
+
+.survey-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  border-radius: 8px;
+  color: #DC2626;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.survey-error svg {
+  flex-shrink: 0;
+  margin-top: 1px;
 }
 
 .loading-spinner {

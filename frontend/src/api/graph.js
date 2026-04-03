@@ -68,3 +68,27 @@ export function getProject(projectId) {
     method: 'get'
   })
 }
+
+/**
+ * Get all projects enriched with simulation/report data (for history panel)
+ * @param {Number} limit - Max results (default 50)
+ * @returns {Promise}
+ */
+export function deleteProject(projectId) {
+  return requestWithRetry(() =>
+    service({
+      url: `/api/graph/project/${projectId}`,
+      method: 'delete'
+    })
+  )
+}
+
+export function getProjectHistory(limit = 50) {
+  return requestWithRetry(() =>
+    service({
+      url: '/api/graph/project/history',
+      method: 'get',
+      params: { limit }
+    })
+  )
+}

@@ -28,6 +28,8 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "pydantic>=2.0.0",
     "anthropic>=0.88.0",
+    # Markdown → PDF export
+    "markdown>=3.0",
 ]
 
 [project.optional-dependencies]

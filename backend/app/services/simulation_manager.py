@@ -268,174 +268,223 @@ class SimulationManager:
             self._save_simulation_state(state)
             
             sim_dir = self._get_simulation_dir(simulation_id)
-            
-            # ========== Phase 1: Read and filter entities ==========
-            if progress_callback:
-                progress_callback("reading", 0, "Connecting to graph...")
 
             if not storage:
                 raise ValueError("storage (GraphStorage) is required for prepare_simulation")
             reader = EntityReader(storage)
-            
+
+            # ========== Phase 1: Read and filter entities ==========
+            # Phase 1 is always re-run (fast — just reads from Neo4j) to get
+            # the entity list needed by later phases.
+            phase1_skipped = (state.entities_count > 0 and len(state.entity_types) > 0)
+            if phase1_skipped:
+                logger.info(
+                    f"[{simulation_id}] Phase 1 already complete: "
+                    f"{state.entities_count} entities — fast re-read"
+                )
+
+            if progress_callback:
+                progress_callback("reading", 0, "Connecting to graph...")
+
             if progress_callback:
                 progress_callback("reading", 30, "Reading node data...")
-            
+
             filtered = reader.filter_defined_entities(
                 graph_id=state.graph_id,
                 defined_entity_types=defined_entity_types,
                 enrich_with_edges=True
             )
-            
+
             state.entities_count = filtered.filtered_count
             state.entity_types = list(filtered.entity_types)
-            
+
             if progress_callback:
                 progress_callback(
-                    "reading", 100, 
+                    "reading", 100,
                     f"Completed, total {filtered.filtered_count} entities",
                     current=filtered.filtered_count,
                     total=filtered.filtered_count
                 )
-            
+
             if filtered.filtered_count == 0:
                 state.status = SimulationStatus.FAILED
                 state.error = "No entities matching criteria found, check if graph is correctly constructed"
                 self._save_simulation_state(state)
                 return state
-            
+
             # ========== Phase 2: Generate Agent Profile ==========
             total_entities = len(filtered.entities)
-            
-            if progress_callback:
-                progress_callback(
-                    "generating_profiles", 0, 
-                    "Starting generation...",
-                    current=0,
-                    total=total_entities
-                )
-            
-            # Pass graph_id to enable graph retrieval functionality, get richer context
-            generator = OasisProfileGenerator(storage=storage, graph_id=state.graph_id)
-            
-            def profile_progress(current, total, msg):
+
+            # Check if profiles were already generated (resume support)
+            profiles_path = os.path.join(sim_dir, "reddit_profiles.json")
+            twitter_profiles_path = os.path.join(sim_dir, "twitter_profiles.csv")
+            phase2_skipped = False
+
+            if os.path.exists(profiles_path):
+                try:
+                    with open(profiles_path, 'r', encoding='utf-8') as f:
+                        existing_profiles = json.load(f)
+                    if len(existing_profiles) >= state.entities_count:
+                        phase2_skipped = True
+                        state.profiles_count = len(existing_profiles)
+                        logger.info(
+                            f"[{simulation_id}] Phase 2 already complete: "
+                            f"{len(existing_profiles)} profiles on disk — skipping"
+                        )
+                        if progress_callback:
+                            progress_callback(
+                                "generating_profiles", 100,
+                                f"Resumed: {len(existing_profiles)} profiles already generated",
+                                current=len(existing_profiles),
+                                total=len(existing_profiles)
+                            )
+                except (json.JSONDecodeError, IOError):
+                    pass  # corrupted file — regenerate
+
+            if not phase2_skipped:
                 if progress_callback:
                     progress_callback(
-                        "generating_profiles", 
-                        int(current / total * 100), 
-                        msg,
-                        current=current,
-                        total=total,
-                        item_name=msg
+                        "generating_profiles", 0,
+                        "Starting generation...",
+                        current=0,
+                        total=total_entities
                     )
-            
-            # Set real-time save file path (prefer Reddit JSON format)
-            realtime_output_path = None
-            realtime_platform = "reddit"
-            if state.enable_reddit:
-                realtime_output_path = os.path.join(sim_dir, "reddit_profiles.json")
+
+                # Pass graph_id to enable graph retrieval functionality, get richer context
+                generator = OasisProfileGenerator(storage=storage, graph_id=state.graph_id)
+
+                def profile_progress(current, total, msg):
+                    if progress_callback:
+                        progress_callback(
+                            "generating_profiles",
+                            int(current / total * 100),
+                            msg,
+                            current=current,
+                            total=total,
+                            item_name=msg
+                        )
+
+                # Set real-time save file path (prefer Reddit JSON format)
+                realtime_output_path = None
                 realtime_platform = "reddit"
-            elif state.enable_twitter:
-                realtime_output_path = os.path.join(sim_dir, "twitter_profiles.csv")
-                realtime_platform = "twitter"
-            
-            profiles = generator.generate_profiles_from_entities(
-                entities=filtered.entities,
-                use_llm=use_llm_for_profiles,
-                progress_callback=profile_progress,
-                graph_id=state.graph_id,  # Pass graph_id for graph retrieval
-                parallel_count=parallel_profile_count,  # Parallel generation count
-                realtime_output_path=realtime_output_path,  # Real-time save path
-                output_platform=realtime_platform  # Output format
-            )
-            
-            state.profiles_count = len(profiles)
-            
-            # Save Profile files (Note: Twitter uses CSV format, Reddit uses JSON format)
-            # Reddit has been saved in real-time during generation, save once more here to ensure completeness
-            if progress_callback:
-                progress_callback(
-                    "generating_profiles", 95, 
-                    "Saving Profile files...",
-                    current=total_entities,
-                    total=total_entities
+                if state.enable_reddit:
+                    realtime_output_path = os.path.join(sim_dir, "reddit_profiles.json")
+                    realtime_platform = "reddit"
+                elif state.enable_twitter:
+                    realtime_output_path = os.path.join(sim_dir, "twitter_profiles.csv")
+                    realtime_platform = "twitter"
+
+                profiles = generator.generate_profiles_from_entities(
+                    entities=filtered.entities,
+                    use_llm=use_llm_for_profiles,
+                    progress_callback=profile_progress,
+                    graph_id=state.graph_id,
+                    parallel_count=parallel_profile_count,
+                    realtime_output_path=realtime_output_path,
+                    output_platform=realtime_platform
                 )
-            
-            if state.enable_reddit:
-                generator.save_profiles(
-                    profiles=profiles,
-                    file_path=os.path.join(sim_dir, "reddit_profiles.json"),
-                    platform="reddit"
-                )
-            
-            if state.enable_twitter:
-                # Twitter uses CSV format! This is OASIS requirement
-                generator.save_profiles(
-                    profiles=profiles,
-                    file_path=os.path.join(sim_dir, "twitter_profiles.csv"),
-                    platform="twitter"
-                )
-            
-            if progress_callback:
-                progress_callback(
-                    "generating_profiles", 100, 
-                    f"Completed, total {len(profiles)} Profiles",
-                    current=len(profiles),
-                    total=len(profiles)
-                )
-            
+
+                state.profiles_count = len(profiles)
+
+                # Save Profile files
+                if progress_callback:
+                    progress_callback(
+                        "generating_profiles", 95,
+                        "Saving Profile files...",
+                        current=total_entities,
+                        total=total_entities
+                    )
+
+                if state.enable_reddit:
+                    generator.save_profiles(
+                        profiles=profiles,
+                        file_path=os.path.join(sim_dir, "reddit_profiles.json"),
+                        platform="reddit"
+                    )
+
+                if state.enable_twitter:
+                    generator.save_profiles(
+                        profiles=profiles,
+                        file_path=os.path.join(sim_dir, "twitter_profiles.csv"),
+                        platform="twitter"
+                    )
+
+                if progress_callback:
+                    progress_callback(
+                        "generating_profiles", 100,
+                        f"Completed, total {len(profiles)} Profiles",
+                        current=len(profiles),
+                        total=len(profiles)
+                    )
+
             # ========== Phase 3: LLM intelligent generation of simulation config ==========
-            if progress_callback:
-                progress_callback(
-                    "generating_config", 0, 
-                    "Analyzing simulation requirements...",
-                    current=0,
-                    total=3
-                )
-            
-            config_generator = SimulationConfigGenerator()
-            
-            if progress_callback:
-                progress_callback(
-                    "generating_config", 30, 
-                    "Calling LLM to generate config...",
-                    current=1,
-                    total=3
-                )
-            
-            sim_params = config_generator.generate_config(
-                simulation_id=simulation_id,
-                project_id=state.project_id,
-                graph_id=state.graph_id,
-                simulation_requirement=simulation_requirement,
-                document_text=document_text,
-                entities=filtered.entities,
-                enable_twitter=state.enable_twitter,
-                enable_reddit=state.enable_reddit
-            )
-            
-            if progress_callback:
-                progress_callback(
-                    "generating_config", 70, 
-                    "Saving config files...",
-                    current=2,
-                    total=3
-                )
-            
-            # Save config files
+            # Check if config was already generated (resume support)
             config_path = os.path.join(sim_dir, "simulation_config.json")
-            with open(config_path, 'w', encoding='utf-8') as f:
-                f.write(sim_params.to_json())
-            
-            state.config_generated = True
-            state.config_reasoning = sim_params.generation_reasoning
-            
-            if progress_callback:
-                progress_callback(
-                    "generating_config", 100, 
-                    "Config generation completed",
-                    current=3,
-                    total=3
+            phase3_skipped = False
+
+            if state.config_generated and os.path.exists(config_path):
+                logger.info(f"[{simulation_id}] Phase 3 already complete — skipping config generation")
+                phase3_skipped = True
+                if progress_callback:
+                    progress_callback(
+                        "generating_config", 100,
+                        "Resumed: config already generated",
+                        current=3,
+                        total=3
+                    )
+
+            if not phase3_skipped:
+                if progress_callback:
+                    progress_callback(
+                        "generating_config", 0,
+                        "Analyzing simulation requirements...",
+                        current=0,
+                        total=3
+                    )
+
+                config_generator = SimulationConfigGenerator()
+
+                if progress_callback:
+                    progress_callback(
+                        "generating_config", 30,
+                        "Calling LLM to generate config...",
+                        current=1,
+                        total=3
+                    )
+
+                sim_params = config_generator.generate_config(
+                    simulation_id=simulation_id,
+                    project_id=state.project_id,
+                    graph_id=state.graph_id,
+                    simulation_requirement=simulation_requirement,
+                    document_text=document_text,
+                    entities=filtered.entities,
+                    enable_twitter=state.enable_twitter,
+                    enable_reddit=state.enable_reddit
                 )
+
+                if progress_callback:
+                    progress_callback(
+                        "generating_config", 70,
+                        "Saving config files...",
+                        current=2,
+                        total=3
+                    )
+
+                # Save config files
+                with open(config_path, 'w', encoding='utf-8') as f:
+                    f.write(sim_params.to_json())
+
+                state.config_generated = True
+                state.config_reasoning = sim_params.generation_reasoning
+
+                if progress_callback:
+                    progress_callback(
+                        "generating_config", 100,
+                        "Config generation completed",
+                        current=3,
+                        total=3
+                    )
             
             # Note: Run scripts remain in backend/scripts/ directory, no longer copy to simulation directory
             # When starting simulation, simulation_runner runs scripts from scripts/ directory

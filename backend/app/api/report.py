@@ -207,6 +207,155 @@ def download_report(report_id: str):
         return jsonify({"success": False, "error": str(e), "traceback": traceback.format_exc()}), 500
 
 
+@report_bp.route('/<report_id>/resume', methods=['POST'])
+def resume_report(report_id: str):
+    """Resume a previously interrupted report generation from the last checkpoint."""
+    try:
+        report = ReportManager.get_report(report_id)
+        if not report:
+            return jsonify({"success": False, "error": f"Report does not exist: {report_id}"}), 404
+
+        if report.status == ReportStatus.COMPLETED:
+            return jsonify({"success": True, "data": {
+                "report_id": report_id, "status": "already_completed"
+            }})
+
+        # Reload simulation/project context from the existing report metadata
+        manager = SimulationManager()
+        state = manager.get_simulation(report.simulation_id)
+        if not state:
+            return jsonify({"success": False, "error": f"Simulation not found: {report.simulation_id}"}), 404
+
+        project = ProjectManager.get_project(state.project_id)
+        if not project:
+            return jsonify({"success": False, "error": f"Project not found: {state.project_id}"}), 404
+
+        graph_id = report.graph_id or state.graph_id or project.graph_id
+        simulation_requirement = project.simulation_requirement or report.simulation_requirement
+
+        storage = current_app.extensions.get('neo4j_storage')
+        if not storage:
+            return jsonify({"success": False, "error": "GraphStorage not initialized"}), 500
+        graph_tools = GraphToolsService(storage=storage)
+
+        # Reset report status to generating so the frontend treats it as active
+        report.status = ReportStatus.GENERATING
+        report.error = None
+        ReportManager.save_report(report)
+
+        task_manager = TaskManager()
+        task_id = task_manager.create_task(
+            task_type="report_generate",
+            metadata={"simulation_id": report.simulation_id, "graph_id": graph_id, "report_id": report_id}
+        )
+
+        def run_resume():
+            try:
+                task_manager.update_task(task_id, status=TaskStatus.PROCESSING, progress=0,
+                                         message="Resuming Report Agent...")
+                agent = ReportAgent(
+                    graph_id=graph_id,
+                    simulation_id=report.simulation_id,
+                    simulation_requirement=simulation_requirement,
+                    graph_tools=graph_tools
+                )
+                def progress_callback(stage, progress, message):
+                    task_manager.update_task(task_id, progress=progress, message=f"[{stage}] {message}")
+                result = agent.generate_report(
+                    progress_callback=progress_callback,
+                    report_id=report_id,
+                    resume=True
+                )
+                ReportManager.save_report(result)
+                if result.status == ReportStatus.COMPLETED:
+                    task_manager.complete_task(task_id, result={"report_id": report_id, "status": "completed"})
+                else:
+                    task_manager.fail_task(task_id, result.error or "Resume failed")
+            except Exception as e:
+                logger.error(f"Report resume failed: {str(e)}")
+                task_manager.fail_task(task_id, str(e))
+
+        thread = threading.Thread(target=run_resume, daemon=True)
+        thread.start()
+
+        return jsonify({"success": True, "data": {
+            "report_id": report_id,
+            "task_id": task_id,
+            "status": "resuming",
+            "message": "Report generation resumed from checkpoint"
+        }})
+
+    except Exception as e:
+        logger.error(f"Failed to resume report: {str(e)}")
+        return jsonify({"success": False, "error": str(e), "traceback": traceback.format_exc()}), 500
+
+
+@report_bp.route('/<report_id>/download/pdf', methods=['GET'])
+def download_report_pdf(report_id: str):
+    try:
+        report = ReportManager.get_report(report_id)
+        if not report:
+            return jsonify({"success": False, "error": f"Report does not exist: {report_id}"}), 404
+
+        md_path = ReportManager._get_report_markdown_path(report_id)
+        if os.path.exists(md_path):
+            with open(md_path, 'r', encoding='utf-8') as f:
+                md_content = f.read()
+        else:
+            md_content = report.markdown_content or ''
+
+        if not md_content:
+            return jsonify({"success": False, "error": "No report content available yet"}), 404
+
+        import io
+        import markdown as markdown_lib
+        import fitz
+
+        html_body = markdown_lib.markdown(md_content, extensions=['extra', 'tables', 'nl2br'])
+        html = f"""<!DOCTYPE html>
+<html>
+<head>
+<style>
+  body {{ font-family: Georgia, serif; font-size: 11pt; line-height: 1.7; color: #1a1a1a; }}
+  h1 {{ font-size: 20pt; font-weight: bold; margin: 0 0 6px; }}
+  h2 {{ font-size: 14pt; font-weight: bold; margin: 28px 0 8px; padding-bottom: 4px; border-bottom: 1px solid #ccc; }}
+  p {{ margin: 0 0 10px; }}
+  blockquote {{ margin: 12px 0; padding: 6px 14px; border-left: 3px solid #999; color: #444; font-style: italic; }}
+  ul, ol {{ margin: 8px 0; padding-left: 22px; }}
+  li {{ margin-bottom: 4px; }}
+  hr {{ border: none; border-top: 1px solid #ddd; margin: 20px 0; }}
+</style>
+</head>
+<body>{html_body}</body>
+</html>"""
+
+        pdf_buffer = io.BytesIO()
+        story = fitz.Story(html=html)
+        writer = fitz.DocumentWriter(pdf_buffer)
+        mediabox = fitz.paper_rect("a4")
+        where = fitz.Rect(50, 50, mediabox.width - 50, mediabox.height - 50)
+
+        more = True
+        while more:
+            device = writer.begin_page(mediabox)
+            more, _ = story.place(where)
+            story.draw(device)
+            writer.end_page()
+        writer.close()
+
+        pdf_buffer.seek(0)
+        return send_file(
+            pdf_buffer,
+            mimetype='application/pdf',
+            as_attachment=True,
+            download_name=f"{report_id}.pdf"
+        )
+
+    except Exception as e:
+        logger.error(f"Failed to generate PDF report: {str(e)}")
+        return jsonify({"success": False, "error": str(e), "traceback": traceback.format_exc()}), 500
+
+
 @report_bp.route('/<report_id>', methods=['DELETE'])
 def delete_report(report_id: str):
     try:
@@ -262,7 +411,8 @@ def chat_with_report_agent():
         )
 
         result = agent.chat(message=message, chat_history=chat_history)
-        return jsonify({"success": True, "data": {"response": result, "simulation_id": simulation_id}})
+        response_text = result.get("response", "") if isinstance(result, dict) else str(result)
+        return jsonify({"success": True, "data": {"response": response_text, "simulation_id": simulation_id}})
 
     except Exception as e:
         logger.error(f"Chat failed: {str(e)}")

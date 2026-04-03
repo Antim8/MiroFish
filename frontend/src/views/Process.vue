@@ -208,6 +208,9 @@
           <div v-else-if="error" class="graph-error">
             <span class="error-icon">⚠</span>
             <p>{{ error }}</p>
+            <button v-if="showResumeOption" class="resume-btn" @click="resumeBuildGraph">
+              ▶ Resume Build
+            </button>
           </div>
         </div>
         
@@ -428,6 +431,7 @@ const currentProjectId = ref(route.params.projectId)
 const loading = ref(true)
 const graphLoading = ref(false)
 const error = ref('')
+const showResumeOption = ref(false)
 const projectData = ref(null)
 const graphData = ref(null)
 const buildProgress = ref(null)
@@ -667,9 +671,18 @@ const updatePhaseByStatus = (status) => {
     case 'graph_completed':
       currentPhase.value = 2
       break
-    case 'failed':
-      error.value = projectData.value?.error || 'Processing failed'
+    case 'failed': {
+      const errMsg = projectData.value?.error || 'Processing failed'
+      const isResumable = /restart|interrupted/i.test(errMsg) && projectData.value?.graph_id
+      if (isResumable) {
+        showResumeOption.value = true
+        error.value = errMsg
+        currentPhase.value = 1
+      } else {
+        error.value = errMsg
+      }
       break
+    }
   }
 }
 
@@ -703,6 +716,38 @@ const startBuildGraph = async () => {
   } catch (err) {
     console.error('Build graph error:', err)
     error.value = 'Failed to start graph build: ' + (err.message || 'Unknown error')
+    buildProgress.value = null
+  }
+}
+
+// Resume an interrupted graph build
+const resumeBuildGraph = async () => {
+  try {
+    showResumeOption.value = false
+    error.value = ''
+    currentPhase.value = 1
+    buildProgress.value = {
+      progress: 0,
+      message: 'Resuming graph build...'
+    }
+
+    const response = await buildGraph({
+      project_id: currentProjectId.value,
+      resume: true
+    })
+
+    if (response.success) {
+      buildProgress.value.message = 'Graph build resumed...'
+      const taskId = response.data.task_id
+      startGraphPolling()
+      startPollingTask(taskId)
+    } else {
+      error.value = response.error || 'Failed to resume graph build'
+      buildProgress.value = null
+    }
+  } catch (err) {
+    console.error('Resume graph build error:', err)
+    error.value = 'Failed to resume graph build: ' + (err.message || 'Unknown error')
     buildProgress.value = null
   }
 }
@@ -1318,6 +1363,22 @@ onUnmounted(() => {
   left: 50%;
   transform: translate(-50%, -50%);
   text-align: center;
+}
+
+.resume-btn {
+  margin-top: 12px;
+  padding: 8px 24px;
+  background: #00d4aa;
+  color: #0a0a0a;
+  border: none;
+  border-radius: 4px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+
+.resume-btn:hover {
+  background: #00f0c0;
 }
 
 .loading-animation {

@@ -74,11 +74,11 @@ def setup_logger(name: str = 'mirofish', level: int = logging.DEBUG) -> logging.
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(detailed_formatter)
 
-    # 2. Console handler - concise logs (INFO and above)
-    # Ensure UTF-8 encoding on Windows to avoid Chinese character issues
+    # 2. Console handler - INFO and above by default; WARNING+ in quiet mode (-q / --quiet)
     _ensure_utf8_stdout()
     console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(logging.INFO)
+    console_level = logging.WARNING if os.environ.get('MIROFISH_LOG_QUIET') == '1' else logging.INFO
+    console_handler.setLevel(console_level)
     console_handler.setFormatter(simple_formatter)
 
     # Add handlers

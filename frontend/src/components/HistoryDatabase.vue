@@ -19,9 +19,9 @@
 
     <!-- Card container (only shown when there are projects) -->
     <div v-if="projects.length > 0" class="cards-container" :class="{ expanded: isExpanded }" :style="containerStyle">
-      <div 
-        v-for="(project, index) in projects" 
-        :key="project.simulation_id"
+      <div
+        v-for="(project, index) in projects"
+        :key="project.project_id"
         class="project-card"
         :class="{ expanded: isExpanded, hovering: hoveringCard === index }"
         :style="getCardStyle(index)"
@@ -29,26 +29,30 @@
         @mouseleave="hoveringCard = null"
         @click="navigateToProject(project)"
       >
-        <!-- Card header: simulation_id and feature availability status -->
+        <!-- Card header: project/sim id, status dots, and error badges -->
         <div class="card-header">
-          <span class="card-id">{{ formatSimulationId(project.simulation_id) }}</span>
+          <span class="card-id">{{ formatProjectId(project) }}</span>
           <div class="card-status-icons">
             <span
               class="status-icon"
-              :class="{ available: project.project_id, unavailable: !project.project_id }"
+              :class="{ available: getProjectStep(project) >= 2, unavailable: getProjectStep(project) < 2 }"
               title="Graph Construction"
-            >◇</span>
+            >◆</span>
             <span
-              class="status-icon available"
+              class="status-icon"
+              :class="{ available: getProjectStep(project) >= 3, unavailable: getProjectStep(project) < 3 }"
               title="Environment Setup"
             >◈</span>
             <span
               class="status-icon"
-              :class="{ available: project.report_id, unavailable: !project.report_id }"
+              :class="{ available: getProjectStep(project) >= 4, unavailable: getProjectStep(project) < 4 }"
               title="Analysis Report"
-            >◆</span>
+            >◇</span>
           </div>
         </div>
+        <!-- Status badges -->
+        <div v-if="isResumable(project)" class="card-badge badge-resume">↺ Resumable</div>
+        <div v-else-if="isFailed(project)" class="card-badge badge-failed">⚠ Failed</div>
 
         <!-- File list area -->
         <div class="card-files-wrapper">
@@ -77,8 +81,8 @@
           </div>
         </div>
 
-        <!-- Card title (first 20 characters of simulation requirement used as title) -->
-        <h3 class="card-title">{{ getSimulationTitle(project.simulation_requirement) }}</h3>
+        <!-- Card title: project name, then fallback to simulation requirement snippet -->
+        <h3 class="card-title">{{ project.name || getSimulationTitle(project.simulation_requirement) }}</h3>
 
         <!-- Card description (full simulation requirement display) -->
         <p class="card-desc">{{ truncateText(project.simulation_requirement, 55) }}</p>
@@ -93,6 +97,16 @@
             <span class="status-dot">●</span> {{ formatRounds(project) }}
           </span>
         </div>
+
+        <!-- Delete button -->
+        <button
+          class="card-delete-btn"
+          :class="{ confirming: deletingId === project.project_id }"
+          @click="handleDelete(project, $event)"
+          :title="deletingId === project.project_id ? 'Click again to confirm delete' : 'Delete project'"
+        >
+          {{ deletingId === project.project_id ? '✕ Confirm' : '✕' }}
+        </button>
 
         <!-- Bottom decoration line (expands on hover) -->
         <div class="card-bottom-line"></div>
@@ -113,7 +127,7 @@
             <!-- Modal header -->
             <div class="modal-header">
               <div class="modal-title-section">
-                <span class="modal-id">{{ formatSimulationId(selectedProject.simulation_id) }}</span>
+                <span class="modal-id">{{ formatProjectId(selectedProject) }}</span>
                 <span class="modal-progress" :class="getProgressClass(selectedProject)">
                   <span class="status-dot">●</span> {{ formatRounds(selectedProject) }}
                 </span>
@@ -143,11 +157,30 @@
               </div>
             </div>
 
+            <!-- Error / resumable state box -->
+            <div
+              v-if="isFailed(selectedProject) || selectedProject.simulation_error"
+              class="modal-error-box"
+            >
+              <span class="error-icon">⚠</span>
+              <span class="error-text">{{ selectedProject.error || selectedProject.simulation_error }}</span>
+              <span v-if="isResumable(selectedProject)" class="resume-hint">
+                Click "Graph Construction" to resume from checkpoint.
+              </span>
+            </div>
+
             <!-- Simulation playback divider -->
             <div class="modal-divider">
               <span class="divider-line"></span>
-              <span class="divider-text">Simulation Playback</span>
+              <span class="divider-text">Navigation</span>
               <span class="divider-line"></span>
+            </div>
+
+            <!-- Continue button (smart — goes to furthest step) -->
+            <div class="modal-continue">
+              <button class="modal-btn-continue" @click="continueTo">
+                Continue → {{ selectedProject.report_id ? 'Report' : selectedProject.simulation_id ? 'Simulation' : 'Graph Build' }}
+              </button>
             </div>
 
             <!-- Navigation buttons -->
@@ -164,6 +197,7 @@
               <button
                 class="modal-btn btn-simulation"
                 @click="goToSimulation"
+                :disabled="!selectedProject.simulation_id"
               >
                 <span class="btn-step">Step2</span>
                 <span class="btn-icon">◈</span>
@@ -193,7 +227,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, onActivated, watch, nextTick } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { getSimulationHistory } from '../api/simulation'
+import { getProjectHistory, deleteProject } from '../api/graph'
 
 const router = useRouter()
 const route = useRoute()
@@ -391,6 +425,31 @@ const truncateFilename = (filename, maxLength) => {
   return truncatedName + ext
 }
 
+// Determine furthest step reached: 0=early, 1=building, 2=graph done, 3=simulation, 4=report
+const getProjectStep = (p) => {
+  if (p.report_id)                        return 4
+  if (p.simulation_id)                    return 3
+  if (p.status === 'graph_completed')     return 2
+  if (p.status === 'graph_building')      return 1
+  return 0
+}
+
+const isResumable = (p) =>
+  /restart|interrupted/i.test(p.error || p.simulation_error || '')
+
+const isFailed = (p) =>
+  p.status === 'failed' || p.simulation_status === 'failed'
+
+// Format project identifier for card header
+const formatProjectId = (p) => {
+  if (p.simulation_id) {
+    const prefix = p.simulation_id.replace('sim_', '').slice(0, 6)
+    return `SIM_${prefix.toUpperCase()}`
+  }
+  const prefix = p.project_id.replace('proj_', '').slice(0, 6)
+  return `PROJ_${prefix.toUpperCase()}`
+}
+
 // Open project details modal
 const navigateToProject = (simulation) => {
   selectedProject.value = simulation
@@ -399,6 +458,32 @@ const navigateToProject = (simulation) => {
 // Close modal
 const closeModal = () => {
   selectedProject.value = null
+}
+
+// Delete a project (with confirmation)
+const deletingId = ref(null)
+
+const handleDelete = async (project, event) => {
+  event.stopPropagation()  // don't open the modal
+
+  if (deletingId.value === project.project_id) {
+    // Second click — confirmed, delete now
+    try {
+      await deleteProject(project.project_id)
+      projects.value = projects.value.filter(p => p.project_id !== project.project_id)
+    } catch (e) {
+      console.error('Delete failed:', e)
+    } finally {
+      deletingId.value = null
+    }
+  } else {
+    // First click — arm the confirmation
+    deletingId.value = project.project_id
+    // Auto-disarm after 3 seconds if user doesn't confirm
+    setTimeout(() => {
+      if (deletingId.value === project.project_id) deletingId.value = null
+    }, 3000)
+  }
 }
 
 // Navigate to Graph Construction page (Project)
@@ -434,11 +519,25 @@ const goToReport = () => {
   }
 }
 
+// Smart "Continue" — navigate to the furthest available step
+const continueTo = () => {
+  if (!selectedProject.value) return
+  const p = selectedProject.value
+  if (p.report_id) {
+    router.push({ name: 'Report', params: { reportId: p.report_id } })
+  } else if (p.simulation_id) {
+    router.push({ name: 'Simulation', params: { simulationId: p.simulation_id } })
+  } else {
+    router.push({ name: 'Process', params: { projectId: p.project_id } })
+  }
+  closeModal()
+}
+
 // Load history projects
 const loadHistory = async () => {
   try {
     loading.value = true
-    const response = await getSimulationHistory(20)
+    const response = await getProjectHistory(50)
     if (response.success) {
       projects.value = response.data || []
     }
@@ -967,6 +1066,52 @@ onUnmounted(() => {
   width: 100%;
 }
 
+/* Delete button */
+.card-delete-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9CA3AF;
+  font-size: 0.65rem;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.2s, background 0.2s, color 0.2s, width 0.2s, border-radius 0.2s;
+  z-index: 30;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.project-card:hover .card-delete-btn {
+  opacity: 1;
+}
+
+.card-delete-btn:hover {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #EF4444;
+}
+
+.card-delete-btn.confirming {
+  width: auto;
+  border-radius: 10px;
+  padding: 0 8px;
+  background: #EF4444;
+  border-color: #EF4444;
+  color: #fff;
+  opacity: 1;
+  font-size: 0.6rem;
+  font-weight: 600;
+}
+
 /* Empty state */
 .empty-state, .loading-state {
   display: flex;
@@ -1336,5 +1481,87 @@ onUnmounted(() => {
   letter-spacing: 0.3px;
   text-align: center;
   line-height: 1.5;
+}
+
+/* Status badges on cards */
+.card-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 0.65rem;
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  margin-bottom: 4px;
+}
+
+.badge-resume {
+  background: rgba(245, 158, 11, 0.15);
+  color: #F59E0B;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.badge-failed {
+  background: rgba(239, 68, 68, 0.12);
+  color: #EF4444;
+  border: 1px solid rgba(239, 68, 68, 0.25);
+}
+
+/* Modal error box */
+.modal-error-box {
+  margin: 0 32px 16px;
+  padding: 10px 14px;
+  background: rgba(239, 68, 68, 0.06);
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.modal-error-box .error-icon {
+  font-size: 0.85rem;
+  color: #EF4444;
+}
+
+.modal-error-box .error-text {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.72rem;
+  color: #EF4444;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.modal-error-box .resume-hint {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.7rem;
+  color: #F59E0B;
+  margin-top: 2px;
+}
+
+/* Continue button */
+.modal-continue {
+  display: flex;
+  justify-content: center;
+  padding: 0 32px 12px;
+}
+
+.modal-btn-continue {
+  padding: 8px 28px;
+  background: #111827;
+  color: #00d4aa;
+  border: 1px solid #00d4aa;
+  border-radius: 4px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  letter-spacing: 0.5px;
+  transition: background 0.2s, color 0.2s;
+}
+
+.modal-btn-continue:hover {
+  background: #00d4aa;
+  color: #111827;
 }
 </style>

@@ -14,6 +14,25 @@
             <h1 class="main-title">{{ reportOutline.title }}</h1>
             <p class="sub-title">{{ reportOutline.summary }}</p>
             <div class="header-divider"></div>
+            <!-- Export buttons — visible once report is fully generated -->
+            <div v-if="isComplete" class="export-actions">
+              <button class="export-btn" @click="downloadReport('md')">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                  <polyline points="14 2 14 8 20 8"></polyline>
+                </svg>
+                Download MD
+              </button>
+              <button class="export-btn export-btn--pdf" @click="downloadReport('pdf')">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                  <polyline points="14 2 14 8 20 8"></polyline>
+                  <line x1="16" y1="13" x2="8" y2="13"></line>
+                  <line x1="16" y1="17" x2="8" y2="17"></line>
+                </svg>
+                Download PDF
+              </button>
+            </div>
           </div>
 
           <!-- Sections List -->
@@ -137,6 +156,24 @@
           </button>
 
           <div class="workflow-divider"></div>
+        </div>
+
+        <!-- Resume banner — shown when generation was interrupted -->
+        <div v-if="resumable && !isComplete" class="resume-banner">
+          <div class="resume-banner-text">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="12" y1="8" x2="12" y2="12"></line>
+              <line x1="12" y1="16" x2="12.01" y2="16"></line>
+            </svg>
+            Generation was interrupted — previous progress is preserved.
+          </div>
+          <button class="resume-action-btn" :disabled="resumeLoading" @click="triggerResume">
+            <svg v-if="!resumeLoading" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="5 3 19 12 5 21 5 3"></polygon>
+            </svg>
+            <span>{{ resumeLoading ? 'Resuming...' : 'Resume Generation' }}</span>
+          </button>
         </div>
 
         <div class="workflow-timeline">
@@ -392,7 +429,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, h, reactive } from 'vue'
 import { useRouter } from 'vue-router'
-import { getAgentLog, getConsoleLog } from '../api/report'
+import { getAgentLog, getConsoleLog, getReport, resumeReport } from '../api/report'
 
 const router = useRouter()
 
@@ -409,6 +446,53 @@ const goToInteraction = () => {
   if (props.reportId) {
     router.push({ name: 'Interaction', params: { reportId: props.reportId } })
   }
+}
+
+// Resume interrupted report
+const resumable = ref(false)
+const resumeLoading = ref(false)
+
+const checkReportStatus = async () => {
+  if (!props.reportId) return
+  try {
+    const res = await getReport(props.reportId)
+    if (res.success && res.data) {
+      const status = res.data.status
+      // Show resume banner if the report is not completed — covers:
+      //   'failed'    (marked by our recovery code on restart)
+      //   'planning'  (recovery code ran before our fix, meta.json not updated)
+      //   'generating' (same — report stuck mid-way)
+      if (status !== 'completed' && !isComplete.value) {
+        resumable.value = true
+      }
+    }
+  } catch (_) { /* ignore */ }
+}
+
+const triggerResume = async () => {
+  if (!props.reportId || resumeLoading.value) return
+  resumeLoading.value = true
+  try {
+    const res = await resumeReport(props.reportId)
+    if (res.success) {
+      resumable.value = false
+      // Polling is already running; new log entries will appear automatically
+    }
+  } catch (e) {
+    console.error('Resume failed:', e)
+  } finally {
+    resumeLoading.value = false
+  }
+}
+
+// Export
+const _apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5001'
+const downloadReport = (format) => {
+  if (!props.reportId) return
+  const path = format === 'pdf'
+    ? `/api/report/${props.reportId}/download/pdf`
+    : `/api/report/${props.reportId}/download`
+  window.open(`${_apiBase}${path}`)
 }
 
 // State
@@ -2174,6 +2258,7 @@ const stopPolling = () => {
 onMounted(() => {
   if (props.reportId) {
     addLog(`Report Agent initialized: ${props.reportId}`)
+    checkReportStatus()
     startPolling()
   }
 })
@@ -2195,8 +2280,10 @@ watch(() => props.reportId, (newId) => {
     expandedLogs.value = new Set()
     collapsedSections.value = new Set()
     isComplete.value = false
+    resumable.value = false
     startTime.value = null
-    
+
+    checkReportStatus()
     startPolling()
   }
 }, { immediate: true })
@@ -2408,6 +2495,43 @@ watch(() => props.reportId, (newId) => {
   height: 1px;
   background: #E5E7EB;
   width: 100%;
+}
+
+.export-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.export-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #374151;
+  background: #F9FAFB;
+  border: 1px solid #D1D5DB;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.export-btn:hover {
+  background: #F3F4F6;
+  border-color: #9CA3AF;
+}
+
+.export-btn--pdf {
+  color: #1D4ED8;
+  border-color: #BFDBFE;
+  background: #EFF6FF;
+}
+
+.export-btn--pdf:hover {
+  background: #DBEAFE;
+  border-color: #93C5FD;
 }
 
 /* Sections List */
@@ -3425,6 +3549,52 @@ watch(() => props.reportId, (newId) => {
 
 .next-step-btn:hover svg {
   transform: translateX(4px);
+}
+
+/* Resume Banner */
+.resume-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 20px 12px;
+  padding: 12px 14px;
+  background: #FFF7ED;
+  border: 1px solid #FED7AA;
+  border-radius: 8px;
+}
+
+.resume-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #92400E;
+}
+
+.resume-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #FFFFFF;
+  background: #D97706;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s;
+}
+
+.resume-action-btn:hover:not(:disabled) {
+  background: #B45309;
+}
+
+.resume-action-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 /* Workflow Empty */

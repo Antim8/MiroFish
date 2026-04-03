@@ -505,6 +505,19 @@ class Neo4jStorage(GraphStorage):
         return result
 
     # ----------------------------------------------------------------
+    # Resume support
+    # ----------------------------------------------------------------
+
+    def count_episodes(self, graph_id: str) -> int:
+        """Count Episode nodes (processed chunks) for a graph."""
+        with self._driver.session() as session:
+            result = session.run(
+                "MATCH (ep:Episode {graph_id: $gid}) RETURN count(ep) AS cnt",
+                gid=graph_id,
+            )
+            record = result.single()
+            return record["cnt"] if record else 0
+
     # Graph info
     # ----------------------------------------------------------------
 

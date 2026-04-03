@@ -49,3 +49,11 @@ export const getReport = (reportId) => {
 export const chatWithReport = (data) => {
   return requestWithRetry(() => service.post('/api/report/chat', data), 3, 1000)
 }
+
+/**
+ * Resume an interrupted report generation from the last checkpoint
+ * @param {string} reportId
+ */
+export const resumeReport = (reportId) => {
+  return requestWithRetry(() => service.post(`/api/report/${reportId}/resume`), 2, 1000)
+}

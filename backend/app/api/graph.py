@@ -74,6 +74,58 @@ def list_projects():
     })
 
 
+@graph_bp.route('/project/history', methods=['GET'])
+def project_history():
+    """
+    List all projects enriched with simulation and report data.
+    Includes projects at every stage (graph build, simulation, report).
+
+    Query params:
+        limit: max results (default 50)
+    """
+    try:
+        limit = request.args.get('limit', 50, type=int)
+
+        projects = ProjectManager.list_projects(limit=limit)
+
+        from ..services.simulation_manager import SimulationManager
+        sim_manager = SimulationManager()
+        sim_by_project = {s.project_id: s for s in sim_manager.list_simulations()}
+
+        result = []
+        for project in projects:
+            item = project.to_dict()
+
+            sim = sim_by_project.get(project.project_id)
+            if sim:
+                item['simulation_id']     = sim.simulation_id
+                item['simulation_status'] = sim.status.value
+                item['entities_count']    = sim.entities_count
+                item['profiles_count']    = sim.profiles_count
+                item['config_generated']  = sim.config_generated
+                item['simulation_error']  = sim.error
+                item['report_id']         = _find_report_id_for_sim(sim.simulation_id)
+            else:
+                item['simulation_id']     = None
+                item['simulation_status'] = None
+                item['entities_count']    = 0
+                item['profiles_count']    = 0
+                item['config_generated']  = False
+                item['simulation_error']  = None
+                item['report_id']         = None
+
+            result.append(item)
+
+        return jsonify({'success': True, 'data': result, 'count': len(result)})
+
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e),
+            'traceback': traceback.format_exc()
+        }), 500
+
+
 @graph_bp.route('/project/<project_id>', methods=['DELETE'])
 def delete_project(project_id: str):
     """
@@ -122,6 +174,30 @@ def reset_project(project_id: str):
         "message": f"Project reset: {project_id}",
         "data": project.to_dict()
     })
+
+
+def _find_report_id_for_sim(simulation_id: str):
+    """Scan uploads/reports/ for a meta.json matching this simulation_id."""
+    import json as _json
+    reports_dir = os.path.join(os.path.dirname(__file__), '../../uploads/reports')
+    if not os.path.exists(reports_dir):
+        return None
+    matches = []
+    for folder in os.listdir(reports_dir):
+        meta_path = os.path.join(reports_dir, folder, 'meta.json')
+        if not os.path.isfile(meta_path):
+            continue
+        try:
+            with open(meta_path, 'r', encoding='utf-8') as f:
+                meta = _json.load(f)
+            if meta.get('simulation_id') == simulation_id:
+                matches.append((meta.get('created_at', ''), meta.get('report_id')))
+        except Exception:
+            continue
+    if not matches:
+        return None
+    matches.sort(key=lambda x: x[0], reverse=True)
+    return matches[0][1]
 
 
 # ============== Interface 1: Upload Files and Generate Ontology ==============
@@ -293,8 +369,9 @@ def build_graph():
         # Parse request
         data = request.get_json() or {}
         project_id = data.get('project_id')
-        logger.debug(f"Request parameters: project_id={project_id}")
-        
+        resume = data.get('resume', False)
+        logger.debug(f"Request parameters: project_id={project_id}, resume={resume}")
+
         if not project_id:
             return jsonify({
                 "success": False,
@@ -318,15 +395,25 @@ def build_graph():
                 "error": "Project has not generated ontology yet. Please call /ontology/generate first"
             }), 400
 
-        if project.status == ProjectStatus.GRAPH_BUILDING and not force:
+        if project.status == ProjectStatus.GRAPH_BUILDING and not force and not resume:
             return jsonify({
                 "success": False,
                 "error": "Graph is being built. Do not submit repeatedly. To force rebuild, add force: true",
                 "task_id": project.graph_build_task_id
             }), 400
 
-        # If force rebuild, reset status
-        if force and project.status in [ProjectStatus.GRAPH_BUILDING, ProjectStatus.FAILED, ProjectStatus.GRAPH_COMPLETED]:
+        # Resume: allow FAILED/GRAPH_BUILDING projects with existing graph_id
+        # to continue without resetting the graph
+        resuming = False
+        if resume and project.graph_id and project.status in [
+            ProjectStatus.FAILED, ProjectStatus.GRAPH_BUILDING
+        ]:
+            resuming = True
+            logger.info(f"Resuming graph build for project {project_id}, graph_id={project.graph_id}")
+            project.error = None
+
+        # If force rebuild (not resume), reset status
+        elif force and project.status in [ProjectStatus.GRAPH_BUILDING, ProjectStatus.FAILED, ProjectStatus.GRAPH_COMPLETED]:
             project.status = ProjectStatus.ONTOLOGY_GENERATED
             project.graph_id = None
             project.graph_build_task_id = None
@@ -374,7 +461,7 @@ def build_graph():
         def build_task():
             build_logger = get_logger('mirofish.build')
             try:
-                build_logger.info(f"[{task_id}] Starting graph build...")
+                build_logger.info(f"[{task_id}] Starting graph build (resume={resuming})...")
                 task_manager.update_task(
                     task_id,
                     status=TaskStatus.PROCESSING,
@@ -397,25 +484,43 @@ def build_graph():
                 )
                 total_chunks = len(chunks)
 
-                # Create graph
-                task_manager.update_task(
-                    task_id,
-                    message="Creating Zep graph...",
-                    progress=10
-                )
-                graph_id = builder.create_graph(name=graph_name)
+                skip_count = 0
 
-                # Update project graph_id
-                project.graph_id = graph_id
-                ProjectManager.save_project(project)
+                if resuming:
+                    # Reuse existing graph — skip creation and ontology
+                    graph_id = project.graph_id
+                    skip_count = storage.count_episodes(graph_id)
+                    build_logger.info(
+                        f"[{task_id}] Resuming: {skip_count}/{total_chunks} chunks "
+                        f"already processed in graph {graph_id}"
+                    )
+                    if skip_count >= total_chunks:
+                        build_logger.info(f"[{task_id}] All chunks already processed — skipping to completion")
+                    task_manager.update_task(
+                        task_id,
+                        message=f"Resuming: {skip_count}/{total_chunks} chunks already processed",
+                        progress=15
+                    )
+                else:
+                    # Fresh build — create graph and set ontology
+                    task_manager.update_task(
+                        task_id,
+                        message="Creating graph...",
+                        progress=10
+                    )
+                    graph_id = builder.create_graph(name=graph_name)
 
-                # Set ontology
-                task_manager.update_task(
-                    task_id,
-                    message="Setting ontology definition...",
-                    progress=15
-                )
-                builder.set_ontology(graph_id, ontology)
+                    # Update project graph_id
+                    project.graph_id = graph_id
+                    ProjectManager.save_project(project)
+
+                    # Set ontology
+                    task_manager.update_task(
+                        task_id,
+                        message="Setting ontology definition...",
+                        progress=15
+                    )
+                    builder.set_ontology(graph_id, ontology)
                 
                 # Add text (progress_callback signature is (msg, progress_ratio))
                 def add_progress_callback(msg, progress_ratio):
@@ -436,7 +541,8 @@ def build_graph():
                     graph_id,
                     chunks,
                     batch_size=3,
-                    progress_callback=add_progress_callback
+                    progress_callback=add_progress_callback,
+                    skip_count=skip_count
                 )
 
                 # Neo4j processing is synchronous, no need to wait
